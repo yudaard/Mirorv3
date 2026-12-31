@@ -1,0 +1,202 @@
+package com.mirrorhp
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
+import android.media.*
+import android.media.projection.MediaProjection
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Surface
+import android.view.WindowManager
+import java.nio.ByteBuffer
+import kotlin.concurrent.thread
+
+private const val VIDEO: Byte = 1
+private const val AUDIO: Byte = 2
+private const val SIZE: Byte = 3
+private const val CONFIG: Byte = 4
+private const val RATE = 44100
+
+/** Sisi target: merekam layar (H.264) dan suara media (PCM). */
+class Capture(private val context: Context, private val projection: MediaProjection, private val channel: Channel) {
+    @Volatile private var running = true
+    private val threads = mutableListOf<Thread>()
+    @Volatile private var newBitrate = 0
+
+    fun setQuality(level: Int) {
+        newBitrate = when (level) { 0 -> 1_000_000; 2 -> 6_000_000; else -> 3_000_000 }
+    }
+
+    private val callback = object : MediaProjection.Callback() {
+        override fun onStop() { if (running) channel.close() }
+    }
+
+    @Suppress("DEPRECATION")
+    fun start() {
+        projection.registerCallback(callback, Handler(Looper.getMainLooper()))
+        val m = android.util.DisplayMetrics()
+        context.getSystemService(WindowManager::class.java).defaultDisplay.getRealMetrics(m)
+        val scale = minOf(1f, 1280f / maxOf(m.widthPixels, m.heightPixels))
+        val w = (m.widthPixels * scale).toInt() / 16 * 16
+        val h = (m.heightPixels * scale).toInt() / 16 * 16
+        State.frameW = w; State.frameH = h
+        channel.sendBytes(ByteBuffer.allocate(9).put(SIZE).putInt(w).putInt(h).array())
+
+        val format = MediaFormat.createVideoFormat("video/avc", w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+        }
+        val codec = MediaCodec.createEncoderByType("video/avc")
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val surface = codec.createInputSurface()
+        codec.start()
+        val display = projection.createVirtualDisplay("MirrorHP", w, h, m.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null)
+
+        threads += thread {
+            val info = MediaCodec.BufferInfo()
+            var lastSync = 0L
+            try {
+                while (running) {
+                    if (System.currentTimeMillis() - lastSync > 2000) {
+                        codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+                        lastSync = System.currentTimeMillis()
+                    }
+                    val rate = newBitrate
+                    if (rate != 0) {
+                        newBitrate = 0
+                        codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, rate) })
+                    }
+                    val i = codec.dequeueOutputBuffer(info, 100_000)
+                    if (i < 0) continue
+                    val buffer = codec.getOutputBuffer(i)!!
+                    val data = ByteArray(info.size + 1)
+                    data[0] = if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) CONFIG else VIDEO
+                    buffer.position(info.offset)
+                    buffer.get(data, 1, info.size)
+                    codec.releaseOutputBuffer(i, false)
+                    channel.sendBytes(data)
+                }
+            } catch (e: Exception) {
+                if (running) channel.close()
+            } finally {
+                runCatching { display?.release() }
+                runCatching { codec.stop() }
+                codec.release()
+                surface.release()
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 29 && context.checkSelfPermission("android.permission.RECORD_AUDIO")
+            == PackageManager.PERMISSION_GRANTED) startAudio()
+    }
+
+    @Suppress("MissingPermission", "NewApi")
+    private fun startAudio() {
+        val record = runCatching {
+            val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()
+            AudioRecord.Builder().setAudioPlaybackCaptureConfig(config)
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(RATE)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build())
+                .build().apply { startRecording() }
+        }.getOrNull() ?: return
+        threads += thread {
+            val data = ByteArray(4097).also { it[0] = AUDIO }
+            try {
+                while (running) {
+                    val n = record.read(data, 1, 4096)
+                    if (n <= 0) break
+                    channel.sendBytes(data.copyOf(n + 1))
+                }
+            } catch (e: Exception) {
+                if (running) channel.close()
+            } finally {
+                runCatching { record.stop() }
+                record.release()
+            }
+        }
+    }
+
+    fun stop() {
+        running = false
+        threads.forEach { it.join(1000) }
+        runCatching { projection.unregisterCallback(callback) }
+        runCatching { projection.stop() }
+    }
+}
+
+/** Sisi pengendali: menampilkan video dan memutar suara. */
+class Player {
+    @Volatile var width = 0
+    @Volatile var height = 0
+    private var surface: Surface? = null
+    private var config: ByteArray? = null
+    private var codec: MediaCodec? = null
+    private var track: AudioTrack? = null
+
+    @Synchronized fun setSurface(s: Surface?) { release(); surface = s }
+
+    @Synchronized fun reset() {
+        release(); width = 0; height = 0; config = null
+        track?.release(); track = null
+    }
+
+    @Synchronized fun onPacket(d: ByteArray) {
+        when (d[0]) {
+            SIZE -> ByteBuffer.wrap(d, 1, 8).let { width = it.int; height = it.int; State.refresh() }
+            CONFIG -> { config = d.copyOfRange(1, d.size); release() }
+            VIDEO -> runCatching { decode(d) }.onFailure { release() }
+            AUDIO -> play(d)
+        }
+    }
+
+    private fun decode(d: ByteArray) {
+        val c = codec ?: create() ?: return
+        val i = c.dequeueInputBuffer(20_000)
+        if (i >= 0) {
+            c.getInputBuffer(i)!!.put(d, 1, d.size - 1)
+            c.queueInputBuffer(i, 0, d.size - 1, System.nanoTime() / 1000, 0)
+        }
+        val info = MediaCodec.BufferInfo()
+        var o = c.dequeueOutputBuffer(info, 10_000)
+        while (o >= 0 || o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+            if (o >= 0) c.releaseOutputBuffer(o, true)
+            o = c.dequeueOutputBuffer(info, 0)
+        }
+    }
+
+    private fun create(): MediaCodec? {
+        val s = surface ?: return null
+        val header = config ?: return null
+        val c = MediaCodec.createDecoderByType("video/avc")
+        c.configure(MediaFormat.createVideoFormat("video/avc", width, height).apply {
+            setByteBuffer("csd-0", ByteBuffer.wrap(header))
+        }, s, null, 0)
+        c.start()
+        codec = c
+        return c
+    }
+
+    private fun play(d: ByteArray) {
+        val t = track ?: AudioTrack.Builder()
+            .setAudioFormat(AudioFormat.Builder().setSampleRate(RATE)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+            .setBufferSizeInBytes(32768).build().also { it.play(); track = it }
+        t.write(d, 1, d.size - 1, AudioTrack.WRITE_NON_BLOCKING)
+    }
+
+    private fun release() {
+        runCatching { codec?.release() }
+        codec = null
+    }
+}
