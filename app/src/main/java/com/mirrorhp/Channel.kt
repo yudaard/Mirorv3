@@ -69,8 +69,8 @@ class Channel(private val socket: Socket, isTarget: Boolean) {
         peerFingerprint = sha(peer).joinToString("") { "%02x".format(it) }
         kotlin.concurrent.thread {
             try {
-                while (writing) {
-                    val item = outQueue.take()
+                while (writing && !socket.isClosed) {
+                    val item = outQueue.poll(1, java.util.concurrent.TimeUnit.SECONDS) ?: continue
                     write(cipher(Cipher.ENCRYPT_MODE, sendKey, sendCount++).doFinal(item.data))
                 }
             } catch (e: Exception) { /* soket ditutup, sesi berakhir */ }
@@ -99,9 +99,6 @@ class Channel(private val socket: Socket, isTarget: Boolean) {
     fun sendBytes(data: ByteArray, urgent: Boolean = false) {
         outQueue.put(Out(urgent, seqGen.getAndIncrement(), data))
     }
-
-    /** Jumlah bingkai video yang masih antre dikirim. */
-    fun videoBacklog() = outQueue.count { !it.urgent && it.data[0] == 1.toByte() }
 
     fun send(text: String) = sendBytes(text.toByteArray(), urgent = true)
 

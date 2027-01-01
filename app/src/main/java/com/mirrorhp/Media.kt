@@ -20,101 +20,24 @@ private const val SIZE: Byte = 3
 private const val CONFIG: Byte = 4
 private const val RATE = 22050
 
-/** Sisi target: merekam layar (H.264) dan suara media (PCM). */
-class Capture(private val context: Context, private val projection: MediaProjection, private val channel: Channel) {
+/** Sisi target: video lewat Rtc, suara media (PCM) lewat Channel. */
+class Capture(private val context: Context, private val consent: android.content.Intent, private val channel: Channel) {
     @Volatile private var running = true
     private val threads = mutableListOf<Thread>()
-    @Volatile private var newBitrate = 0
+    private lateinit var projection: MediaProjection
 
-    fun setQuality(level: Int) {
-        newBitrate = when (level) { 0 -> 1_000_000; 2 -> 5_000_000; else -> 2_500_000 }
-    }
-
-    private val callback = object : MediaProjection.Callback() {
-        override fun onStop() { if (running) channel.close() }
-    }
+    fun setQuality(level: Int) = Rtc.setQuality(level)
 
     @Suppress("DEPRECATION")
     fun start() {
-        projection.registerCallback(callback, Handler(Looper.getMainLooper()))
         val m = android.util.DisplayMetrics()
         context.getSystemService(WindowManager::class.java).defaultDisplay.getRealMetrics(m)
-        val scale = minOf(1f, 960f / maxOf(m.widthPixels, m.heightPixels))
+        val scale = minOf(1f, 1280f / maxOf(m.widthPixels, m.heightPixels))
         val w = (m.widthPixels * scale).toInt() / 16 * 16
         val h = (m.heightPixels * scale).toInt() / 16 * 16
         State.frameW = w; State.frameH = h
         channel.sendBytes(ByteBuffer.allocate(9).put(SIZE).putInt(w).putInt(h).array())
-
-        val format = MediaFormat.createVideoFormat("video/avc", w, h).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 2_500_000)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
-        }
-        val codec = MediaCodec.createEncoderByType("video/avc")
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val surface = codec.createInputSurface()
-        codec.start()
-        val display = projection.createVirtualDisplay("MirrorHP", w, h, m.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null)
-
-        threads += thread {
-            val info = MediaCodec.BufferInfo()
-            var lastSync = 0L
-            var skipping = false
-            var maxRate = 2_500_000
-            var curRate = maxRate
-            var lastAdjust = System.currentTimeMillis()
-            fun applyRate() = codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, curRate) })
-            try {
-                while (running) {
-                    if (System.currentTimeMillis() - lastSync > 2000) {
-                        codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
-                        lastSync = System.currentTimeMillis()
-                    }
-                    val rate = newBitrate
-                    if (rate != 0) {
-                        newBitrate = 0
-                        maxRate = rate; curRate = rate; applyRate()
-                    }
-                    val i = codec.dequeueOutputBuffer(info, 100_000)
-                    if (i < 0) continue
-                    val buffer = codec.getOutputBuffer(i)!!
-                    val data = ByteArray(info.size + 1)
-                    data[0] = if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) CONFIG else VIDEO
-                    buffer.position(info.offset)
-                    buffer.get(data, 1, info.size)
-                    codec.releaseOutputBuffer(i, false)
-                    // Jaringan tertinggal: buang bingkai sampai bingkai kunci berikutnya
-                    if (data[0] == VIDEO) {
-                        val backlog = channel.videoBacklog()
-                        if (backlog > 5 && !skipping) {
-                            skipping = true
-                            curRate = maxOf(600_000, curRate * 7 / 10); applyRate()
-                            lastAdjust = System.currentTimeMillis()
-                        } else if (curRate < maxRate && System.currentTimeMillis() - lastAdjust > 5000) {
-                            // Jaringan sudah lancar: naikkan kualitas pelan-pelan
-                            curRate = minOf(maxRate, curRate * 12 / 10); applyRate()
-                            lastAdjust = System.currentTimeMillis()
-                        }
-                        if (skipping) {
-                            if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME == 0 || backlog > 1) continue
-                            skipping = false
-                        }
-                    }
-                    channel.sendBytes(data)
-                }
-            } catch (e: Exception) {
-                if (running) channel.close()
-            } finally {
-                runCatching { display?.release() }
-                runCatching { codec.stop() }
-                codec.release()
-                surface.release()
-            }
-        }
+        projection = Rtc.share(context, channel, consent, w, h) { if (running) channel.close() }
         if (Build.VERSION.SDK_INT >= 29 && context.checkSelfPermission("android.permission.RECORD_AUDIO")
             == PackageManager.PERMISSION_GRANTED) startAudio()
     }
@@ -152,8 +75,7 @@ class Capture(private val context: Context, private val projection: MediaProject
     fun stop() {
         running = false
         threads.forEach { it.join(1000) }
-        runCatching { projection.unregisterCallback(callback) }
-        runCatching { projection.stop() }
+        Rtc.close()
     }
 }
 

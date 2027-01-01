@@ -86,9 +86,7 @@ channel = Channel(socket, true)
                 notify(1, notification("sesi", "Sesi aktif: HP ini sedang terhubung"))
                 if (Build.VERSION.SDK_INT >= 29) startForeground(1, notification("sesi", "Layar HP ini sedang dibagikan"),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-                val projection = getSystemService(android.media.projection.MediaProjectionManager::class.java)
-                    .getMediaProjection(State.consentCode, State.consent!!)!!
-                capture = Capture(this, projection, channel).also { it.start() }
+                capture = Capture(this, State.consent!!, channel).also { it.start() }
                 log("Sesi dimulai")
                 channel.keepAlive {
                     if (it[0].toInt() == 9 && it.size == 2) capture?.setQuality(it[1].toInt())
@@ -97,6 +95,7 @@ channel = Channel(socket, true)
                         State.chatLog.add("Pengendali: $text")
                         main.post { android.widget.Toast.makeText(this, "Chat: $text", 1).show() }
                     }
+                    else if (it[0].toInt() == 21) State.channel?.let { c -> Rtc.onSdp(this, c, it) }
                     else if (State.viewOnly) { /* kontrol dan salinan diabaikan */ }
                     else if (it.isNotEmpty() && it[0].toInt() == 10) {
                         val text = String(it, 1, it.size - 1)

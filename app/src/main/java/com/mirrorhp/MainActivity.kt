@@ -183,12 +183,11 @@ class MainActivity : Activity() {
             }
         }
         root.addView(stop, full())
-        screen = SurfaceView(this)
-        screen.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(h: SurfaceHolder) { player.setSurface(h.surface) }
-            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {}
-            override fun surfaceDestroyed(h: SurfaceHolder) { player.setSurface(null) }
-        })
+        screen = org.webrtc.SurfaceViewRenderer(this).also {
+            it.init(Rtc.egl.eglBaseContext, null)
+            it.setScalingType(org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT)
+            Rtc.view = it
+        }
         // Ketuk dikirim sebagai satu perintah utuh, jadi jeda jaringan tidak mengubahnya jadi tekan lama.
         var lastSent = 0L
         var startX = 0f; var startY = 0f; var curX = 0f; var curY = 0f
@@ -326,6 +325,9 @@ class MainActivity : Activity() {
     override fun onPause() { State.onChange = null; super.onPause() }
     override fun onDestroy() {
         stopSearch()
+        val renderer = screen as org.webrtc.SurfaceViewRenderer
+        if (Rtc.view === renderer) Rtc.view = null
+        renderer.release()
         if (isFinishing && !State.targetOn) {
             cancelled = true
             State.channel?.close()
@@ -338,7 +340,7 @@ class MainActivity : Activity() {
         val watching = !State.targetOn && State.channel != null
         viewer.visibility = if (watching) View.VISIBLE else View.GONE
         bubble.visibility = viewer.visibility
-        if (watching) fit()
+        if (watching) fit() else (screen as org.webrtc.SurfaceViewRenderer).clearImage()
         shareClip.visibility = if (State.targetOn && State.channel != null) View.VISIBLE else View.GONE
         chat.visibility = shareClip.visibility
         val ips = addresses()
@@ -361,6 +363,12 @@ class MainActivity : Activity() {
         val show = State.targetOn && State.channel == null && ips.isNotEmpty()
         qr.visibility = if (show) View.VISIBLE else View.GONE
         if (show) qr.setImageBitmap(code("mirrorhp://${ips.first()}"))
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (!State.targetOn && State.channel != null) sendControl(byteArrayOf(6, 1))
+        else @Suppress("DEPRECATION") super.onBackPressed()
     }
 
     private fun sendControl(data: ByteArray) {
@@ -520,11 +528,14 @@ class MainActivity : Activity() {
                                 State.chatLog.add("Target: $t"); runOnUiThread { toast("Chat: $t") }
                             }
                             else if (it[0].toInt() == 10) receiveClip(String(it, 1, it.size - 1))
+                            else if (it[0].toInt() == 20) Rtc.onSdp(applicationContext, channel, it)
                             else player.onPacket(it)
                         }
+                        Rtc.close()
                         State.set("Sesi diakhiri")
                     } else State.set("Ditolak oleh HP target")
                 } catch (e: Exception) {
+                    Rtc.close()
                     retry = wasConnected && !cancelled && !socket.isClosed && ++attempt <= 5
                     State.set(when {
                         retry -> "Koneksi putus, menyambung ulang ($attempt/5)...\nTekan Izinkan lagi di HP target."

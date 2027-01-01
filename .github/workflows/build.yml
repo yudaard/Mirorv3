@@ -9,6 +9,11 @@ jobs:
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '9.6.0' }
+      - name: Unduh pustaka WebRTC
+        run: |
+          mkdir -p app/libs
+          curl -fL -o app/libs/libwebrtc.aar https://github.com/webrtc-sdk/android/releases/download/v137.7151.05/libwebrtc.aar
+          echo "2343a6462b66130e0ac4ed62cbcf5592aac7d5cf8d55c13e3db18a118023d57b  app/libs/libwebrtc.aar" | sha256sum -c
       - run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with: { name: MirrorHP-apk, path: app/build/outputs/apk/debug/*.apk }
