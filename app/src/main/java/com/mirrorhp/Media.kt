@@ -143,21 +143,36 @@ class Player {
     private var codec: MediaCodec? = null
     private var track: AudioTrack? = null
 
+    // Decoding dikerjakan di thread sendiri, terpisah dari thread pembaca jaringan.
+    // Kalau decoder sempat tertinggal, bingkai lama dibuang (bukan ditumpuk), supaya
+    // delay tidak terus membesar seiring waktu dan gambar selalu mengejar yang terbaru.
+    private val queue = java.util.concurrent.LinkedBlockingDeque<ByteArray>(2)
+    @Volatile private var decoding = true
+    private val decodeThread = thread(name = "mirrorhp-decode") {
+        while (decoding) {
+            val d = queue.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS) ?: continue
+            synchronized(this) { runCatching { decode(d) }.onFailure { release() } }
+        }
+    }
+
     @Synchronized fun setSurface(s: Surface?) { release(); surface = s }
 
     @Synchronized fun reset() {
         release(); width = 0; height = 0; config = null
         track?.release(); track = null
+        queue.clear()
     }
 
-    @Synchronized fun onPacket(d: ByteArray) {
+    fun onPacket(d: ByteArray) {
         when (d[0]) {
             SIZE -> ByteBuffer.wrap(d, 1, 8).let { width = it.int; height = it.int; State.refresh() }
-            CONFIG -> { config = d.copyOfRange(1, d.size); release() }
-            VIDEO -> runCatching { decode(d) }.onFailure { release() }
+            CONFIG -> synchronized(this) { config = d.copyOfRange(1, d.size); release(); queue.clear() }
+            VIDEO -> while (!queue.offer(d)) queue.poll()
             AUDIO -> play(d)
         }
     }
+
+    fun destroy() { decoding = false }
 
     private fun decode(d: ByteArray) {
         val c = codec ?: create() ?: return

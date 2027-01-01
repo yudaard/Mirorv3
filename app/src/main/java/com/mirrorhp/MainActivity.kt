@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
@@ -16,6 +17,15 @@ import android.widget.*
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.integration.android.IntentIntegrator
 import com.google.zxing.qrcode.QRCodeWriter
+import com.mirrorhp.UI.dangerButton
+import com.mirrorhp.UI.dp
+import com.mirrorhp.UI.ghostButton
+import com.mirrorhp.UI.primaryButton
+import com.mirrorhp.UI.rounded
+import com.mirrorhp.UI.sectionCard
+import com.mirrorhp.UI.setDot
+import com.mirrorhp.UI.spacer
+import com.mirrorhp.UI.statusPill
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -24,18 +34,23 @@ import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private lateinit var status: TextView
+    private lateinit var statusDot: View
     private lateinit var shareClip: Button
     private lateinit var chat: Button
     private lateinit var screen: SurfaceView
     private lateinit var viewer: FrameLayout
     private val player = State.player
-    private lateinit var panel: LinearLayout
+    private lateinit var bubble: Button
     private val sender = java.util.concurrent.Executors.newSingleThreadExecutor()
     private lateinit var qr: ImageView
     private lateinit var allow: Button
     private lateinit var deny: Button
     private lateinit var stop: Button
     private lateinit var found: LinearLayout
+    private lateinit var askCard: LinearLayout
+    private lateinit var statusWord: TextView
+
+    private fun full() = LinearLayout.LayoutParams(-1, -2)
     private var discovery: NsdManager.DiscoveryListener? = null
     @Volatile private var connecting = false
     @Volatile private var cancelled = false
@@ -47,55 +62,119 @@ class MainActivity : Activity() {
         val old = Thread.getDefaultUncaughtExceptionHandler()
         if (old !is CrashLogger) Thread.setDefaultUncaughtExceptionHandler(CrashLogger(log, old))
         if (log.exists()) { showError(log.readText()); log.delete() }
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 48, 48, 48) }
-        fun <T : View> add(v: T) = v.also { root.addView(it) }
-        fun button(text: String, action: () -> Unit) =
-            add(Button(this).apply { this.text = text; setOnClickListener { action() } })
 
-        status = add(TextView(this).apply { textSize = 18f })
-        allow = button("Izinkan") {
+        val bg = resources.getColor(R.color.bg, theme)
+        val textSecondary = resources.getColor(R.color.text_secondary, theme)
+        val textPrimary = resources.getColor(R.color.text_primary, theme)
+        val strokeColor = resources.getColor(R.color.stroke, theme)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(18), dp(28), dp(18), dp(28))
+        }
+
+        root.addView(TextView(this).apply {
+            text = "Mirror HP"
+            setTextColor(textPrimary)
+            textSize = 24f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        root.addView(TextView(this).apply {
+            text = "Mirroring dan kontrol HP ke HP lewat WiFi/hotspot"
+            setTextColor(textSecondary)
+            textSize = 13f
+            setPadding(0, dp(4), 0, dp(20))
+        })
+
+        val (pillRow, dot, label) = statusPill()
+        statusDot = dot; statusWord = label
+        root.addView(pillRow, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(10) })
+        status = TextView(this).apply {
+            setTextColor(textSecondary); textSize = 13f
+            setPadding(0, 0, 0, dp(20))
+        }
+        root.addView(status)
+
+        // Kartu permintaan koneksi: hanya tampak saat ada perangkat yang minta diizinkan.
+        askCard = sectionCard("Permintaan koneksi")
+        val askRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        allow = primaryButton("Izinkan") {
             State.asking = false; render()
             safe { startActivityForResult(getSystemService(android.media.projection.MediaProjectionManager::class.java)
                 .createScreenCaptureIntent(), 2) }
         }
-        deny = button("Tolak") { State.asking = false; State.answer.offer(false); render() }
-        button("Jadikan HP ini target") {
+        deny = dangerButton("Tolak") { State.asking = false; State.answer.offer(false); render() }
+        askRow.addView(allow, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(10) })
+        askRow.addView(deny, LinearLayout.LayoutParams(0, -2, 1f))
+        askCard.addView(askRow)
+        root.addView(askCard)
+
+        // Kartu "jadi target": HP ini dikendalikan dari HP lain.
+        val targetCard = sectionCard("Jadikan HP ini target")
+        targetCard.addView(primaryButton("Jadikan HP ini target") {
             if (Build.VERSION.SDK_INT >= 29) requestPermissions(arrayOf("android.permission.RECORD_AUDIO"), 3)
             startForegroundService(Intent(this, TargetService::class.java))
-        }
-        button("Lupakan perangkat tepercaya") {
+        }, full())
+        targetCard.addView(spacer(this, 10))
+        targetCard.addView(ghostButton("Aktifkan kontrol (di HP target)") {
+            startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }, full())
+        targetCard.addView(spacer(this, 10))
+        targetCard.addView(ghostButton("Lupakan perangkat tepercaya") {
             getSharedPreferences("trusted", MODE_PRIVATE).edit().clear().apply()
             toast("Semua perangkat tepercaya dilupakan. Koneksi berikutnya akan minta Izinkan lagi.")
-        }
-        button("Aktifkan kontrol (di HP target)") {
-            startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        }
-        shareClip = button("Kirim salinan ke pengendali") { sendClip() }
-        add(CheckBox(this).apply {
+        }, full())
+        targetCard.addView(spacer(this, 14))
+        targetCard.addView(CheckBox(this).apply {
             text = "Hanya lihat (tanpa kontrol)"
+            setTextColor(textPrimary)
             setOnCheckedChangeListener { _, on -> State.viewOnly = on }
             isChecked = State.viewOnly
         })
-        chat = button("Kirim chat") { writeChat() }
-        button("Riwayat sesi") {
+        targetCard.addView(spacer(this, 10))
+        shareClip = ghostButton("Kirim salinan ke pengendali") { sendClip() }
+        targetCard.addView(shareClip, full())
+        targetCard.addView(spacer(this, 10))
+        chat = ghostButton("Kirim chat") { writeChat() }
+        targetCard.addView(chat, full())
+        targetCard.addView(spacer(this, 10))
+        targetCard.addView(ghostButton("Riwayat sesi") {
             val file = java.io.File(filesDir, "riwayat.txt")
             android.app.AlertDialog.Builder(this).setTitle("Riwayat sesi")
                 .setMessage(if (file.exists()) file.readLines().takeLast(30).joinToString("\n") else "Belum ada")
                 .setPositiveButton("Tutup", null).show()
-        }
-        qr = add(ImageView(this))
-        button("Pindai QR (pengendali)") {
-            if (busy()) return@button
+        }, full())
+        qr = ImageView(this)
+        targetCard.addView(qr, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+        root.addView(targetCard)
+
+        // Kartu "jadi pengendali": menyambung ke HP target.
+        val controllerCard = sectionCard("Jadikan HP ini pengendali")
+        controllerCard.addView(primaryButton("Pindai QR di HP target") {
+            if (busy()) return@primaryButton
             safe {
                 IntentIntegrator(this).setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
                     .setBeepEnabled(false).setPrompt("Pindai QR di HP target").initiateScan()
             }
+        }, full())
+        controllerCard.addView(spacer(this, 10))
+        controllerCard.addView(ghostButton("Cari otomatis di WiFi") { if (!busy()) safe { search() } }, full())
+        found = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        controllerCard.addView(found, full())
+        controllerCard.addView(spacer(this, 10))
+        val ip = EditText(this).apply {
+            hint = "atau ketik IP HP target"
+            setHintTextColor(textSecondary); setTextColor(textPrimary)
+            background = rounded(Color.TRANSPARENT, 14, this@MainActivity, strokeColor, 1)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
         }
-        button("Cari otomatis") { if (!busy()) safe { search() } }
-        found = add(LinearLayout(this).apply { orientation = LinearLayout.VERTICAL })
-        val ip = add(EditText(this).apply { hint = "atau ketik IP HP target" })
-        button("Hubungkan") { connect(ip.text.toString().trim()) }
-        stop = button("Putuskan") {
+        controllerCard.addView(ip, full())
+        controllerCard.addView(spacer(this, 10))
+        controllerCard.addView(primaryButton("Hubungkan") { connect(ip.text.toString().trim()) }, full())
+        root.addView(controllerCard)
+
+        stop = dangerButton("Putuskan") {
             if (State.targetOn) stopService(Intent(this, TargetService::class.java))
             else {
                 cancelled = true
@@ -103,6 +182,7 @@ class MainActivity : Activity() {
                 if (channel != null) channel.close() else pending?.let { runCatching { it.close() } }
             }
         }
+        root.addView(stop, full())
         screen = SurfaceView(this)
         screen.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(h: SurfaceHolder) { player.setSurface(h.surface) }
@@ -125,31 +205,54 @@ class MainActivity : Activity() {
             }
             true
         }
+        val floatingDisconnect = Button(this).apply {
+            text = "Putuskan"; isAllCaps = false; textSize = 13f
+            setTextColor(Color.parseColor("#2A1C0E"))
+            typeface = Typeface.DEFAULT_BOLD
+            background = rounded(resources.getColor(R.color.warn, theme), 999, this@MainActivity)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setOnClickListener { State.channel?.close() }
+        }
         viewer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK); visibility = View.GONE; keepScreenOn = true
             addView(screen, FrameLayout.LayoutParams(-1, -1, 17))
-            addView(Button(this@MainActivity).apply { text = "Putuskan"; setOnClickListener { State.channel?.close() } },
-                FrameLayout.LayoutParams(-2, -2, 53))
+            addView(floatingDisconnect, FrameLayout.LayoutParams(-2, -2, 53).apply {
+                topMargin = dp(16); marginEnd = dp(16)
+            })
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> post { fit() } }
+        }
+        // Balon melayang berisi semua menu (Kembali, Home, Recent, Ketik, dll), bisa digeser
+        // ke posisi mana saja supaya tidak menutupi bagian layar yang sedang dikontrol.
+        bubble = Button(this).apply {
+            text = "☰"; textSize = 20f; setTextColor(Color.parseColor("#0B1120"))
+            typeface = Typeface.DEFAULT_BOLD
+            background = rounded(resources.getColor(R.color.accent, theme), 999, this@MainActivity)
+        }
+        var bStartX = 0f; var bStartY = 0f; var bRawX = 0f; var bRawY = 0f; var bMoved = false
+        bubble.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    bStartX = v.translationX; bStartY = v.translationY
+                    bRawX = e.rawX; bRawY = e.rawY; bMoved = false; true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - bRawX; val dy = e.rawY - bRawY
+                    if (kotlin.math.abs(dx) > 12 || kotlin.math.abs(dy) > 12) bMoved = true
+                    v.translationX = bStartX + dx; v.translationY = bStartY + dy
+                    true
+                }
+                MotionEvent.ACTION_UP -> { if (!bMoved) menu(); true }
+                else -> false
+            }
         }
         setContentView(FrameLayout(this).apply {
             fitsSystemWindows = true
             addView(ScrollView(this@MainActivity).apply { addView(root) })
-            val bar = LinearLayout(this@MainActivity)
-            fun key(label: String, action: () -> Unit) = bar.addView(Button(this@MainActivity).apply {
-                text = label; setOnClickListener { action() }
-            }, LinearLayout.LayoutParams(0, -2, 1f))
-            key("Kembali") { sendControl(byteArrayOf(6, 1)) }
-            key("Home") { sendControl(byteArrayOf(6, 2)) }
-            key("Recent") { sendControl(byteArrayOf(6, 3)) }
-            key("Ketik") { typeText() }
-            key("Menu") { menu() }
-            panel = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK)
-                addView(viewer, LinearLayout.LayoutParams(-1, 0, 1f))
-                addView(bar)
-            }
-            addView(panel)
+            addView(viewer)
+            addView(bubble, FrameLayout.LayoutParams(130, 130).apply {
+                gravity = android.view.Gravity.BOTTOM or android.view.Gravity.END
+                marginEnd = 32; bottomMargin = 180
+            })
         })
 
         val needed = mutableListOf<String>()
@@ -182,15 +285,26 @@ class MainActivity : Activity() {
         maybeAutoAllow()
         val watching = !State.targetOn && State.channel != null
         viewer.visibility = if (watching) View.VISIBLE else View.GONE
-        panel.visibility = viewer.visibility
+        bubble.visibility = viewer.visibility
         if (watching) fit()
         shareClip.visibility = if (State.targetOn && State.channel != null) View.VISIBLE else View.GONE
         chat.visibility = shareClip.visibility
         val ips = addresses()
         status.text = State.status + if (State.targetOn) "\nIP: ${ips.joinToString()}" else ""
+        statusWord.text = when {
+            watching || (State.targetOn && State.channel != null) -> "Tersambung"
+            State.asking -> "Menunggu izin"
+            connecting -> "Menghubungkan..."
+            State.targetOn -> "Menunggu koneksi"
+            else -> "Siap"
+        }
+        setDot(statusDot, this, when {
+            watching || (State.targetOn && State.channel != null) -> R.color.ok_dot
+            State.asking || connecting -> R.color.warn
+            else -> R.color.idle_dot
+        })
         val ask = if (State.asking) View.VISIBLE else View.GONE
-        allow.visibility = ask
-        deny.visibility = ask
+        askCard.visibility = ask
         stop.visibility = if (State.targetOn || State.channel != null || connecting) View.VISIBLE else View.GONE
         val show = State.targetOn && State.channel == null && ips.isNotEmpty()
         qr.visibility = if (show) View.VISIBLE else View.GONE
@@ -199,15 +313,27 @@ class MainActivity : Activity() {
 
     private fun sendControl(data: ByteArray) {
         val channel = State.channel ?: return
-        sender.execute { runCatching { channel.sendBytes(data) } }
+        sender.execute { runCatching { channel.sendBytes(data, urgent = true) } }
     }
 
     private fun menu() {
         android.app.AlertDialog.Builder(this)
-            .setItems(arrayOf("Kualitas video", "Kirim salinan ke HP target", "Screenshot", "Chat", "Volume +", "Volume -")) { _, i ->
+            .setItems(arrayOf(
+                "Kembali", "Home", "Recent", "Ketik",
+                "Kualitas video", "Kirim salinan ke HP target", "Screenshot", "Chat",
+                "Volume +", "Volume -"
+            )) { _, i ->
                 when (i) {
-                    0 -> chooseQuality(); 1 -> sendClip(); 2 -> screenshot(); 3 -> writeChat()
-                    else -> sendControl(byteArrayOf(6, i.toByte()))
+                    0 -> sendControl(byteArrayOf(6, 1))
+                    1 -> sendControl(byteArrayOf(6, 2))
+                    2 -> sendControl(byteArrayOf(6, 3))
+                    3 -> typeText()
+                    4 -> chooseQuality()
+                    5 -> sendClip()
+                    6 -> screenshot()
+                    7 -> writeChat()
+                    8 -> sendControl(byteArrayOf(6, 4))
+                    else -> sendControl(byteArrayOf(6, 5))
                 }
             }.show()
     }
@@ -403,10 +529,8 @@ class MainActivity : Activity() {
                     override fun onServiceResolved(i: NsdServiceInfo) {
                         val host = i.host?.hostAddress ?: return
                         runOnUiThread {
-                            found.addView(Button(this@MainActivity).apply {
-                                text = "${i.serviceName} ($host)"
-                                setOnClickListener { connect(host) }
-                            })
+                            val item = with(this@MainActivity) { ghostButton("${i.serviceName} ($host)") { connect(host) } }
+                            found.addView(item, full().apply { topMargin = this@MainActivity.dp(8) })
                         }
                     }
                 })
