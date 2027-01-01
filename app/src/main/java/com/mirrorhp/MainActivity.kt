@@ -238,20 +238,9 @@ class MainActivity : Activity() {
             }
             true
         }
-        val floatingDisconnect = Button(this).apply {
-            text = "Putuskan"; isAllCaps = false; textSize = 13f
-            setTextColor(Color.parseColor("#2A1C0E"))
-            typeface = Typeface.DEFAULT_BOLD
-            background = rounded(resources.getColor(R.color.warn, theme), 999, this@MainActivity)
-            setPadding(dp(16), dp(8), dp(16), dp(8))
-            setOnClickListener { State.channel?.close() }
-        }
         viewer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK); visibility = View.GONE; keepScreenOn = true
             addView(screen, FrameLayout.LayoutParams(-1, -1, 17))
-            addView(floatingDisconnect, FrameLayout.LayoutParams(-2, -2, 53).apply {
-                topMargin = dp(16); marginEnd = dp(16)
-            })
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> post { fit() } }
         }
         // Balon melayang berisi semua menu (Kembali, Home, Recent, Ketik, dll), bisa digeser
@@ -262,24 +251,54 @@ class MainActivity : Activity() {
             background = rounded(resources.getColor(R.color.accent, theme), 999, this@MainActivity)
         }
         var bStartX = 0f; var bStartY = 0f; var bRawX = 0f; var bRawY = 0f; var bMoved = false
+        var bHidden = false
         bubble.setOnTouchListener { v, e ->
+            val area = v.parent as View
+            val minX = area.paddingLeft.toFloat()
+            val maxX = (area.width - area.paddingRight - v.width).toFloat()
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    bStartX = v.translationX; bStartY = v.translationY
-                    bRawX = e.rawX; bRawY = e.rawY; bMoved = false; true
+                    bStartX = v.x; bStartY = v.y
+                    bRawX = e.rawX; bRawY = e.rawY; bMoved = false
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - bRawX; val dy = e.rawY - bRawY
                     if (kotlin.math.abs(dx) > 12 || kotlin.math.abs(dy) > 12) bMoved = true
-                    v.translationX = bStartX + dx; v.translationY = bStartY + dy
-                    true
+                    if (bMoved) {
+                        v.x = bStartX + dx
+                        v.y = (bStartY + dy).coerceIn(area.paddingTop.toFloat(),
+                            maxOf(area.paddingTop, area.height - area.paddingBottom - v.height).toFloat())
+                        v.alpha = 1f
+                    }
                 }
-                MotionEvent.ACTION_UP -> { if (!bMoved) menu(); true }
-                else -> false
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val left = v.x + v.width / 2 < area.width / 2
+                    if (bHidden) {
+                        // Ketuk atau geser ke tengah: munculkan lagi
+                        bHidden = false; v.alpha = 1f
+                        v.x = if (bMoved) v.x.coerceIn(minX + 32, maxOf(minX + 32, maxX - 32))
+                              else if (left) minX + 32 else maxX - 32
+                    } else if (bMoved && (v.x <= minX + 8 || v.x >= maxX - 8)) {
+                        // Digeser sampai tepi: sembunyikan, sisakan sedikit untuk ditarik
+                        bHidden = true; v.alpha = 0.5f
+                        v.x = if (left) minX - v.width * 0.65f else maxX + v.width * 0.65f
+                    } else if (!bMoved && e.actionMasked == MotionEvent.ACTION_UP) menu()
+                }
             }
+            true
+        }
+        // Agar geser dari tepi tidak dianggap gestur Kembali oleh Android
+        if (Build.VERSION.SDK_INT >= 29) bubble.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            v.systemGestureExclusionRects = listOf(android.graphics.Rect(0, 0, v.width, v.height))
         }
         setContentView(FrameLayout(this).apply {
             fitsSystemWindows = true
+            // Layar diputar: kembalikan gelembung ke posisi awal agar tidak hilang
+            addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
+                if (r - l != orr - ol || b - t != ob - ot) {
+                    bubble.translationX = 0f; bubble.translationY = 0f; bubble.alpha = 1f; bHidden = false
+                }
+            }
             addView(ScrollView(this@MainActivity).apply { addView(root) })
             addView(viewer)
             addView(bubble, FrameLayout.LayoutParams(130, 130).apply {
@@ -354,7 +373,7 @@ class MainActivity : Activity() {
             .setItems(arrayOf(
                 "Kembali", "Home", "Recent", "Ketik",
                 "Kualitas video", "Kirim salinan ke HP target", "Screenshot", "Chat",
-                "Volume +", "Volume -"
+                "Volume +", "Volume -", "Putuskan"
             )) { _, i ->
                 when (i) {
                     0 -> sendControl(byteArrayOf(6, 1))
@@ -366,7 +385,8 @@ class MainActivity : Activity() {
                     6 -> screenshot()
                     7 -> writeChat()
                     8 -> sendControl(byteArrayOf(6, 4))
-                    else -> sendControl(byteArrayOf(6, 5))
+                    9 -> sendControl(byteArrayOf(6, 5))
+                    else -> State.channel?.close()
                 }
             }.show()
     }
