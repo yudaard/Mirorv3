@@ -189,19 +189,52 @@ class MainActivity : Activity() {
             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {}
             override fun surfaceDestroyed(h: SurfaceHolder) { player.setSurface(null) }
         })
+        // Ketuk dikirim sebagai satu perintah utuh, jadi jeda jaringan tidak mengubahnya jadi tekan lama.
         var lastSent = 0L
+        var startX = 0f; var startY = 0f; var curX = 0f; var curY = 0f
+        var holding = false
+        var holdSince = 0L
+        var pendingUp: Runnable? = null
+        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+        fun sendTouch(phase: Int, x: Float, y: Float) {
+            sendControl(java.nio.ByteBuffer.allocate(10).put(12).put(phase.toByte())
+                .putFloat((x / screen.width).coerceIn(0f, 1f))
+                .putFloat((y / screen.height).coerceIn(0f, 1f)).array())
+        }
+        val startHold = Runnable {
+            holding = true; holdSince = android.os.SystemClock.uptimeMillis()
+            sendTouch(0, startX, startY)
+        }
         screen.setOnTouchListener { v, e ->
-            val phase = when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> 0
-                MotionEvent.ACTION_MOVE -> 1
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 2
-                else -> -1
-            }
-            if (phase >= 0 && (phase != 1 || e.eventTime - lastSent >= 40)) {
-                lastSent = e.eventTime
-                sendControl(java.nio.ByteBuffer.allocate(10).put(12).put(phase.toByte())
-                    .putFloat((e.x / v.width).coerceIn(0f, 1f))
-                    .putFloat((e.y / v.height).coerceIn(0f, 1f)).array())
+            curX = e.x; curY = e.y
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    pendingUp?.let { v.removeCallbacks(it); it.run() }
+                    startX = e.x; startY = e.y; holding = false
+                    v.postDelayed(startHold, 400L)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!holding && kotlin.math.hypot(e.x - startX, e.y - startY) > slop) {
+                        v.removeCallbacks(startHold)
+                        holding = true; holdSince = 0L
+                        sendTouch(0, startX, startY)
+                    }
+                    if (holding && e.eventTime - lastSent >= 40) {
+                        lastSent = e.eventTime
+                        sendTouch(1, e.x, e.y)
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.removeCallbacks(startHold)
+                    if (holding) {
+                        val x = curX; val y = curY
+                        val up = Runnable { pendingUp = null; sendTouch(2, x, y) }
+                        // Tekan lama ditahan minimal 700 ms agar terbaca di HP target
+                        val wait = holdSince + 700 - android.os.SystemClock.uptimeMillis()
+                        if (holdSince > 0 && wait > 0) { pendingUp = up; v.postDelayed(up, wait) } else up.run()
+                        holding = false
+                    } else if (e.actionMasked == MotionEvent.ACTION_UP) sendTouch(3, startX, startY)
+                }
             }
             true
         }

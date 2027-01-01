@@ -62,6 +62,7 @@ class Capture(private val context: Context, private val projection: MediaProject
         threads += thread {
             val info = MediaCodec.BufferInfo()
             var lastSync = 0L
+            var skipping = false
             try {
                 while (running) {
                     if (System.currentTimeMillis() - lastSync > 2000) {
@@ -81,6 +82,15 @@ class Capture(private val context: Context, private val projection: MediaProject
                     buffer.position(info.offset)
                     buffer.get(data, 1, info.size)
                     codec.releaseOutputBuffer(i, false)
+                    // Jaringan tertinggal: buang bingkai sampai bingkai kunci berikutnya
+                    if (data[0] == VIDEO) {
+                        val backlog = channel.videoBacklog()
+                        if (backlog > 5) skipping = true
+                        if (skipping) {
+                            if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME == 0 || backlog > 1) continue
+                            skipping = false
+                        }
+                    }
                     channel.sendBytes(data)
                 }
             } catch (e: Exception) {

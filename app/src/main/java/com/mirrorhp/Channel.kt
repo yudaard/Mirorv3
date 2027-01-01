@@ -37,6 +37,7 @@ class Channel(private val socket: Socket, isTarget: Boolean) {
 
     init {
         socket.tcpNoDelay = true
+        socket.sendBufferSize = 128 * 1024
         val pair = KeyPairGenerator.getInstance("EC")
             .apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
         val mine = pair.public.encoded
@@ -98,6 +99,9 @@ class Channel(private val socket: Socket, isTarget: Boolean) {
     fun sendBytes(data: ByteArray, urgent: Boolean = false) {
         outQueue.put(Out(urgent, seqGen.getAndIncrement(), data))
     }
+
+    /** Jumlah bingkai video yang masih antre dikirim. */
+    fun videoBacklog() = outQueue.count { !it.urgent && it.data[0] == 1.toByte() }
 
     fun send(text: String) = sendBytes(text.toByteArray(), urgent = true)
 

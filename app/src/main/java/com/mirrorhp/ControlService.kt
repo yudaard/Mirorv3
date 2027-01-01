@@ -66,6 +66,14 @@ class ControlService : AccessibilityService() {
     private var generation = 0
 
     private fun touch(phase: Int, x: Float, y: Float) {
+        if (phase == 3) {
+            generation++
+            stroke = null; active = false; up = false; busy = false
+            val path = Path().apply { moveTo(x, y) }
+            dispatchGesture(GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 50)).build(), null, null)
+            return
+        }
         nextX = x; nextY = y
         if (phase == 0) {
             generation++
